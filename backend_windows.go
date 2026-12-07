@@ -32,6 +32,10 @@ type readDirChangesW struct {
 	mu      sync.Mutex // Protects access to watches, closed
 	watches watchMap   // Map of watches (key: i-number)
 	closed  bool       // Set to true when Close() is first called
+
+	// Removed watches that still have a completion packet queued; kept here
+	// so they're not garbage collected. Only used in the I/O thread.
+	removed map[*watch]struct{}
 }
 
 var defaultBufferSize = 50
@@ -46,6 +50,7 @@ func newBackend(ev chan Event, errs chan error) (backend, error) {
 		Errors:  errs,
 		port:    port,
 		watches: make(watchMap),
+		removed: make(map[*watch]struct{}),
 		input:   make(chan *input, 1),
 		done:    make(chan chan<- error, 1),
 	}
@@ -251,6 +256,8 @@ type watch struct {
 	names   map[string]uint64 // Map of names being watched and their notify flags
 	rename  string            // Remembers the old name while renaming a file
 	buf     []byte            // buffer, allocated later
+	pending int               // Number of reads without a completion packet yet
+	gone    bool              // Handle closed and removed from the watchMap
 }
 
 type (
@@ -470,6 +477,10 @@ func (w *readDirChangesW) startRead(watch *watch) error {
 		w.mu.Lock()
 		delete(w.watches[watch.ino.volume], watch.ino.index)
 		w.mu.Unlock()
+		watch.gone = true
+		if watch.pending > 0 {
+			w.removed[watch] = struct{}{}
+		}
 		return nil
 	}
 
@@ -488,6 +499,7 @@ func (w *readDirChangesW) startRead(watch *watch) error {
 		w.startRead(watch)
 		return err
 	}
+	watch.pending++
 	return nil
 }
 
@@ -539,6 +551,17 @@ func (w *readDirChangesW) readEvents() {
 					in.reply <- w.remWatch(in.path)
 				}
 			default:
+			}
+			continue
+		}
+
+		// A read can complete after the watch was removed (e.g. if a file
+		// changed just before Remove() closed the handle); the handle may
+		// have been reused by then, so don't touch it.
+		watch.pending--
+		if watch.gone {
+			if watch.pending <= 0 {
+				delete(w.removed, watch)
 			}
 			continue
 		}
