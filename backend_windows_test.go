@@ -7,10 +7,39 @@
 package fsnotify
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
+
+// Issue #807: sendError must not consume a pending Close() request from the
+// done channel. sendEvent puts the request back so the reader can service it;
+// sendError used to drop it, leaving Close() blocked forever when a second
+// error was pending at the same time Close() signalled the reader.
+func TestSendErrorKeepsCloseRequest(t *testing.T) {
+	w := &readDirChangesW{
+		Errors: make(chan error), // no reader: force the w.done case in sendError
+		done:   make(chan chan<- error, 1),
+	}
+	closeReq := make(chan error)
+	w.done <- closeReq // simulate Close() signalling the reader
+
+	if got := w.sendError(errors.New("boom")); got {
+		t.Fatal("sendError reported success although the watcher is closing")
+	}
+
+	// The close request must still be available to the reader loop.
+	select {
+	case ch := <-w.done:
+		if ch != closeReq {
+			t.Fatal("sendError returned a different close request")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sendError dropped the close request; Close() would block forever")
+	}
+}
 
 func TestRemoveState(t *testing.T) {
 	// TODO: the Windows backend is too confusing; needs some serious attention.
