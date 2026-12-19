@@ -386,6 +386,48 @@ func TestClose(t *testing.T) {
 	})
 }
 
+func TestErrorDoesNotBlockEvents(t *testing.T) {
+	w := newWatcher(t)
+	defer w.Close()
+
+	sender, ok := w.b.(interface {
+		sendError(error) bool
+		sendEvent(Event) bool
+	})
+	if !ok {
+		t.Fatal("watcher backend does not expose shared send methods")
+	}
+
+	errSent := make(chan bool)
+	go func() {
+		errSent <- sender.sendError(errors.New("synthetic error"))
+	}()
+	select {
+	case ok := <-errSent:
+		if !ok {
+			t.Fatal("sendError reported a closed watcher")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sendError blocked without an Errors receiver")
+	}
+
+	eventSent := make(chan bool)
+	go func() {
+		eventSent <- sender.sendEvent(Event{Name: "synthetic", Op: Create})
+	}()
+	select {
+	case event := <-w.Events:
+		if event.Name != "synthetic" || event.Op != Create {
+			t.Fatalf("unexpected event: %#v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sendEvent blocked after an unread error")
+	}
+	if ok := <-eventSent; !ok {
+		t.Fatal("sendEvent reported a closed watcher")
+	}
+}
+
 func TestAdd(t *testing.T) {
 	t.Run("doesn't exist", func(t *testing.T) {
 		t.Parallel()
