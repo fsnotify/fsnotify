@@ -222,7 +222,7 @@ var (
 
 // NewWatcher creates a new Watcher.
 func NewWatcher() (*Watcher, error) {
-	ev, errs := make(chan Event, defaultBufferSize), make(chan error)
+	ev, errs := make(chan Event, defaultBufferSize), make(chan error, 1)
 	b, err := newBackend(ev, errs)
 	if err != nil {
 		return nil, err
@@ -239,7 +239,7 @@ func NewWatcher() (*Watcher, error) {
 // cases, and whenever possible you will be better off increasing the kernel
 // buffers instead of adding a large userspace buffer.
 func NewBufferedWatcher(sz uint) (*Watcher, error) {
-	ev, errs := make(chan Event, sz), make(chan error)
+	ev, errs := make(chan Event, sz), make(chan error, 1)
 	b, err := newBackend(ev, errs)
 	if err != nil {
 		return nil, err
