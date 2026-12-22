@@ -468,6 +468,13 @@ func (w *inotify) handleEvent(inEvent *unix.InotifyEvent, buf *[65536]byte, offs
 			}
 		}
 
+		// Skip if we're watching both this path and the parent; the parent
+		// will already send a rename (IN_MOVED_FROM) so no need to do it
+		// twice.
+		if p := w.watches.byPath(filepath.Dir(watch.path)); p != nil && p != watch && p.flags&unix.IN_MOVED_FROM != 0 {
+			return Event{}, true
+		}
+
 		if watch.recurse() {
 			return Event{Name: watch.path, Op: Rename}, true
 		}
@@ -476,8 +483,7 @@ func (w *inotify) handleEvent(inEvent *unix.InotifyEvent, buf *[65536]byte, offs
 	/// Skip if we're watching both this path and the parent; the parent will
 	/// already send a delete so no need to do it twice.
 	if inEvent.Mask&unix.IN_DELETE_SELF != 0 {
-		_, ok := w.watches.path[filepath.Dir(watch.path)]
-		if ok {
+		if p := w.watches.byPath(filepath.Dir(watch.path)); p != nil && p != watch && p.flags&unix.IN_DELETE != 0 {
 			return Event{}, true
 		}
 	}
