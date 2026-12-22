@@ -151,3 +151,27 @@ func TestInotifyDeleteOpenFile(t *testing.T) {
 	e = w.stop(t)
 	cmpEvents(t, tmp, e, newEvents(t, `remove /file`))
 }
+
+// Renaming a watched path whose parent is also watched should send a single
+// Rename event: the parent watch reports IN_MOVED_FROM and the path's own
+// watch reports IN_MOVE_SELF for the same rename. This mirrors the existing
+// de-duplication of IN_DELETE_SELF vs. the parent's IN_DELETE.
+func TestInotifyRenameWatchedChild(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	dir := join(tmp, "dir")
+	mkdir(t, dir)
+
+	w := newCollector(t)
+	w.collect(t)
+	addWatch(t, w.w, tmp)
+	addWatch(t, w.w, dir)
+
+	mv(t, dir, tmp, "dir2")
+
+	cmpEvents(t, tmp, w.stop(t), newEvents(t, `
+		rename /dir
+		create /dir2 ← /dir
+	`))
+}
