@@ -491,6 +491,27 @@ func (w *readDirChangesW) startRead(watch *watch) error {
 	return nil
 }
 
+func finalPathName(handle windows.Handle) (string, error) {
+	buf := make([]uint16, 512)
+	n, err := windows.GetFinalPathNameByHandle(handle, &buf[0], uint32(len(buf)), 0)
+	if err != nil {
+		return "", err
+	}
+	if n >= uint32(len(buf)) {
+		buf = make([]uint16, n+1)
+		n, err = windows.GetFinalPathNameByHandle(handle, &buf[0], uint32(len(buf)), 0)
+		if err != nil {
+			return "", err
+		}
+	}
+	return windows.UTF16ToString(buf[:n]), nil
+}
+
+type pathCandidate struct {
+	ww   *watch
+	path string
+}
+
 // readEvents reads from the I/O completion port, converts the
 // received events into Event objects and sends them via the Events channel.
 // Entry point to the I/O thread.
@@ -600,15 +621,41 @@ func (w *readDirChangesW) readEvents() {
 			case windows.FILE_ACTION_RENAMED_NEW_NAME:
 				// Update saved path of all sub-watches and rename the
 				// names entry under the lock so WatchList() can't observe
-				// a torn state.
+				// a torn state. Windows keeps handles of directories
+				// that left the renamed directory, so check where each
+				// candidate lives now before rewriting its path.
 				old := filepath.Join(watch.path, watch.rename)
 				w.mu.Lock()
+				var candidates []pathCandidate
 				for _, watchMap := range w.watches {
 					for _, ww := range watchMap {
 						if hasPathPrefix(ww.path, old) {
-							ww.path = filepath.Join(fullname, strings.TrimPrefix(ww.path, old))
+							candidates = append(candidates, pathCandidate{ww, ww.path})
 						}
 					}
+				}
+				w.mu.Unlock()
+
+				renamedPath := ""
+				if parentPath, err := finalPathName(watch.ino.handle); err == nil {
+					renamedPath = filepath.Join(parentPath, name)
+				}
+
+				updates := make([]pathCandidate, 0, len(candidates))
+				for _, c := range candidates {
+					if renamedPath != "" {
+						if currentPath, err := finalPathName(c.ww.ino.handle); err == nil {
+							if !hasPathPrefix(strings.ToLower(currentPath), strings.ToLower(renamedPath)) {
+								continue
+							}
+						}
+					}
+					updates = append(updates, pathCandidate{c.ww, filepath.Join(fullname, strings.TrimPrefix(c.path, old))})
+				}
+
+				w.mu.Lock()
+				for _, u := range updates {
+					u.ww.path = u.path
 				}
 				if watch.names[watch.rename] != 0 {
 					watch.names[name] |= watch.names[watch.rename]
