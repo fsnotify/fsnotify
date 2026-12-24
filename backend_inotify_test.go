@@ -7,6 +7,7 @@
 package fsnotify
 
 import (
+	"encoding/binary"
 	"errors"
 	"os"
 	"strconv"
@@ -14,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestRemoveState(t *testing.T) {
@@ -150,4 +153,22 @@ func TestInotifyDeleteOpenFile(t *testing.T) {
 	fp.Close()
 	e = w.stop(t)
 	cmpEvents(t, tmp, e, newEvents(t, `remove /file`))
+}
+
+// The read buffer is a byte array with no alignment guarantee, so decoding
+// an event header must work at any offset. Casting the buffer to
+// *unix.InotifyEvent was an unaligned load that misread Len on ARMv5 and
+// panicked (#815).
+func TestDecodeInotifyEventUnaligned(t *testing.T) {
+	want := unix.InotifyEvent{Wd: 7, Mask: unix.IN_MOVED_FROM, Cookie: 0x12345678, Len: 16}
+	for offset := range 4 {
+		buf := make([]byte, offset+unix.SizeofInotifyEvent)
+		binary.NativeEndian.PutUint32(buf[offset:], uint32(want.Wd))
+		binary.NativeEndian.PutUint32(buf[offset+4:], want.Mask)
+		binary.NativeEndian.PutUint32(buf[offset+8:], want.Cookie)
+		binary.NativeEndian.PutUint32(buf[offset+12:], want.Len)
+		if got := decodeInotifyEvent(buf[offset:]); got != want {
+			t.Errorf("offset %d: got %+v, want %+v", offset, got, want)
+		}
+	}
 }
