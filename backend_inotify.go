@@ -3,6 +3,7 @@
 package fsnotify
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -12,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unsafe"
 
 	"github.com/fsnotify/fsnotify/internal"
 	"golang.org/x/sys/unix"
@@ -389,8 +389,15 @@ func (w *inotify) readEvents() {
 		// offset points to at least one whole event.
 		var offset uint32
 		for offset <= uint32(n-unix.SizeofInotifyEvent) {
-			// Point to the event in the buffer.
-			inEvent := (*unix.InotifyEvent)(unsafe.Pointer(&buf[offset]))
+			inEvent := decodeInotifyEvent(buf[offset:])
+
+			// The name must fit in what was read; never slice past n.
+			if inEvent.Len > uint32(n)-offset-unix.SizeofInotifyEvent {
+				if !w.sendError(errors.New("notify: short read in readEvents()")) {
+					return
+				}
+				break
+			}
 
 			if inEvent.Mask&unix.IN_Q_OVERFLOW != 0 {
 				if !w.sendError(ErrEventOverflow) {
@@ -398,7 +405,7 @@ func (w *inotify) readEvents() {
 				}
 			}
 
-			ev, ok := w.handleEvent(inEvent, &buf, offset)
+			ev, ok := w.handleEvent(&inEvent, &buf, offset)
 			if !ok {
 				return
 			}
@@ -523,9 +530,26 @@ func (w *inotify) handleEvent(inEvent *unix.InotifyEvent, buf *[65536]byte, offs
 	return ev, true
 }
 
+// decodeInotifyEvent reads an inotify event header from buf, which must
+// hold at least unix.SizeofInotifyEvent bytes.
+//
+// buf is a byte array, so it is only guaranteed to be 1-byte aligned.
+// Casting it to *unix.InotifyEvent is an unaligned load: on ARMv5 with
+// alignment faults ignored that returns a rotated word, misreading Len
+// and panicking when slicing out the name. Decode the fields instead,
+// which is alignment-safe on every architecture.
+func decodeInotifyEvent(buf []byte) unix.InotifyEvent {
+	return unix.InotifyEvent{
+		Wd:     int32(binary.NativeEndian.Uint32(buf[0:4])),
+		Mask:   binary.NativeEndian.Uint32(buf[4:8]),
+		Cookie: binary.NativeEndian.Uint32(buf[8:12]),
+		Len:    binary.NativeEndian.Uint32(buf[12:16]),
+	}
+}
+
 func inotifyEventName(buf *[65536]byte, offset, nameLen uint32) string {
 	start := int(offset + unix.SizeofInotifyEvent)
-	bytes := (*[unix.PathMax]byte)(unsafe.Pointer(&buf[start]))[:nameLen:nameLen]
+	bytes := buf[start : start+int(nameLen)]
 	for nameLen > 0 && bytes[nameLen-1] == 0 {
 		nameLen--
 	}
