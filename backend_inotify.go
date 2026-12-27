@@ -164,20 +164,20 @@ func (w *inotify) Close() error {
 		return nil
 	}
 
-	// Causes any blocking reads to return with an error, provided the file
-	// still supports deadline operations.
-	err := w.inotifyFile.Close()
-	if err != nil {
-		return err
-	}
+	// Hold mu while closing so a concurrent Add/Remove can't operate on
+	// w.fd after it's closed: the fd number may immediately be reused by
+	// another watcher, and InotifyRmWatch on it would remove that
+	// watcher's watches. Closing the fd removes all of this watcher's
+	// kernel watches, so there is no need to remove them individually.
+	// Also causes any blocking reads to return with an error, provided the
+	// file still supports deadline operations.
 	w.mu.Lock()
-	for name := range w.watches.path {
-		w.remove(name)
-	}
+	err := w.inotifyFile.Close()
+	w.watches = newWatches()
 	w.mu.Unlock()
 
 	<-w.doneResp // Wait for readEvents() to finish.
-	return nil
+	return err
 }
 
 func (w *inotify) Add(name string) error { return w.AddWith(name) }
@@ -230,6 +230,9 @@ func (w *inotify) AddWith(path string, opts ...addOpt) error {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.isClosed() {
+		return ErrClosed
+	}
 	path, recurse := recursivePath(path)
 	if recurse {
 		return filepath.WalkDir(path, func(root string, d fs.DirEntry, err error) error {
@@ -305,6 +308,9 @@ func (w *inotify) Remove(name string) error {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.isClosed() {
+		return nil
+	}
 	return w.remove(filepath.Clean(name))
 }
 
@@ -341,6 +347,9 @@ func (w *inotify) WatchList() []string {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.isClosed() {
+		return nil
+	}
 	entries := make([]string, 0, w.watches.len())
 	for pathname := range w.watches.path {
 		entries = append(entries, pathname)
