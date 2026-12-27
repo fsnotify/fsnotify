@@ -36,11 +36,13 @@ type (
 		byUser map[string]struct{}         // Watches added with Watcher.Add()
 	}
 	watch struct {
-		wd       int
-		name     string
-		linkName string // In case of links; name is the target, and this is the link.
-		isDir    bool
-		dirFlags uint32
+		wd                  int
+		name                string
+		linkName            string // In case of links; name is the target, and this is the link.
+		isDir               bool
+		dirFlags            uint32
+		trackSymlinkRemoval bool
+		symlinkTarget       string
 	}
 )
 
@@ -116,6 +118,20 @@ func (w *watches) add(path, linkPath string, fd int, isDir bool) {
 		w.byDir[parent] = byDir
 	}
 	byDir[fd] = struct{}{}
+}
+
+func (w *watches) setSymlinkTarget(path, target string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	fd, ok := w.path[path]
+	if !ok {
+		return
+	}
+	info := w.wd[fd]
+	info.trackSymlinkRemoval = true
+	info.symlinkTarget = target
+	w.wd[fd] = info
 }
 
 func (w *watches) byWd(fd int) (watch, bool) {
@@ -341,6 +357,7 @@ func (w *kqueue) addWatch(name string, flags uint32, listDir bool) (string, erro
 	name = filepath.Clean(name)
 
 	info, alreadyWatching := w.watches.byPath(name)
+	var symlinkTarget string
 	if !alreadyWatching {
 		fi, err := os.Lstat(name)
 		if err != nil {
@@ -350,6 +367,13 @@ func (w *kqueue) addWatch(name string, flags uint32, listDir bool) (string, erro
 		// Don't watch sockets or named pipes.
 		if (fi.Mode()&os.ModeSocket == os.ModeSocket) || (fi.Mode()&os.ModeNamedPipe == os.ModeNamedPipe) {
 			return "", nil
+		}
+		if listDir && fi.Mode()&os.ModeSymlink != 0 {
+			if target, err := os.Stat(name); err == nil && !target.IsDir() {
+				if link, err := os.Readlink(name); err == nil {
+					symlinkTarget = cleanSymlinkTarget(name, link)
+				}
+			}
 		}
 
 		// Follow symlinks, but only for paths added with Add(), and not paths
@@ -396,6 +420,9 @@ func (w *kqueue) addWatch(name string, flags uint32, listDir bool) (string, erro
 
 	if !alreadyWatching {
 		w.watches.add(name, info.linkName, info.wd, info.isDir)
+		if symlinkTarget != "" {
+			w.watches.setSymlinkTarget(name, symlinkTarget)
+		}
 	}
 
 	// Watch the directory if it has not been watched before, or if it was
@@ -613,6 +640,42 @@ func (w *kqueue) dirChange(dir string) error {
 		return fmt.Errorf("fsnotify.dirChange %q: %w", dir, err)
 	}
 
+	// kqueue follows symlinks when opening directory entries, so removing a
+	// symlink doesn't generate a vnode event for the watched path. Detect
+	// removed symlinks from the directory listing instead.
+	symlinkTargets := make(map[string]struct{})
+	for _, f := range files {
+		if f.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		path := filepath.Join(dir, f.Name())
+		link, err := os.Readlink(path)
+		if err == nil {
+			symlinkTargets[cleanSymlinkTarget(path, link)] = struct{}{}
+		}
+	}
+	for _, path := range w.watches.watchesInDir(dir) {
+		info, ok := w.watches.byPath(path)
+		if !ok || !info.trackSymlinkRemoval {
+			continue
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+
+		// A symlink may have been renamed. In that case the new directory
+		// entry will point to the same target, and the normal create path below
+		// reports the new name.
+		_, renamed := symlinkTargets[info.symlinkTarget]
+		if err := w.remove2(path, false); err != nil && !errors.Is(err, ErrNonExistentWatch) {
+			return err
+		}
+		w.watches.markSeen(path, false)
+		if !renamed && !w.sendEvent(Event{Name: path, Op: Remove}) {
+			return nil
+		}
+	}
+
 	for _, f := range files {
 		fi, err := f.Info()
 		if err != nil {
@@ -632,6 +695,13 @@ func (w *kqueue) dirChange(dir string) error {
 		}
 	}
 	return nil
+}
+
+func cleanSymlinkTarget(path, target string) string {
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(path), target)
+	}
+	return filepath.Clean(target)
 }
 
 // Send a create event if the file isn't already being tracked, and start
