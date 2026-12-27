@@ -644,12 +644,34 @@ func (w *kqueue) sendCreateIfNew(path string, fi os.FileInfo) error {
 	}
 
 	// Like watchDirectoryFiles, but without doing another ReadDir.
+	watchPath := path
 	path, err := w.internalWatch(path, fi)
 	if err != nil {
+		if _, statErr := os.Lstat(watchPath); errors.Is(statErr, os.ErrNotExist) {
+			w.cleanupRemovedWatch(watchPath)
+		}
 		return err
 	}
+
+	// The entry may have been removed after internalWatch opened it but
+	// before the descriptor was registered. Do not keep a dead descriptor
+	// or mark the path as seen, otherwise a later file with the same name
+	// will never produce another Create event.
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		w.cleanupRemovedWatch(path)
+		return nil
+	}
+
 	w.watches.markSeen(path, true)
 	return nil
+}
+
+func (w *kqueue) cleanupRemovedWatch(path string) {
+	if info, ok := w.watches.byPath(path); ok {
+		unix.Close(info.wd)
+		w.watches.remove(info.wd, path)
+	}
+	w.watches.markSeen(path, false)
 }
 
 func (w *kqueue) internalWatch(name string, fi os.FileInfo) (string, error) {
