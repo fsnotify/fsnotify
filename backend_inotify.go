@@ -164,17 +164,18 @@ func (w *inotify) Close() error {
 		return nil
 	}
 
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	// Causes any blocking reads to return with an error, provided the file
-	// still supports deadline operations.
+	// still supports deadline operations. Keep this under w.mu so AddWith and
+	// Remove cannot use the descriptor after it has been closed.
 	err := w.inotifyFile.Close()
 	if err != nil {
 		return err
 	}
-	w.mu.Lock()
 	for name := range w.watches.path {
 		w.remove(name)
 	}
-	w.mu.Unlock()
 
 	<-w.doneResp // Wait for readEvents() to finish.
 	return nil
@@ -183,9 +184,6 @@ func (w *inotify) Close() error {
 func (w *inotify) Add(name string) error { return w.AddWith(name) }
 
 func (w *inotify) AddWith(path string, opts ...addOpt) error {
-	if w.isClosed() {
-		return ErrClosed
-	}
 	if debug {
 		fmt.Fprintf(os.Stderr, "FSNOTIFY_DEBUG: %s  AddWith(%q)\n",
 			time.Now().Format("15:04:05.000000000"), path)
@@ -230,6 +228,9 @@ func (w *inotify) AddWith(path string, opts ...addOpt) error {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.isClosed() {
+		return ErrClosed
+	}
 	path, recurse := recursivePath(path)
 	if recurse {
 		return filepath.WalkDir(path, func(root string, d fs.DirEntry, err error) error {
@@ -295,9 +296,6 @@ func (w *inotify) register(path string, flags uint32, wf watchFlag) error {
 }
 
 func (w *inotify) Remove(name string) error {
-	if w.isClosed() {
-		return nil
-	}
 	if debug {
 		fmt.Fprintf(os.Stderr, "FSNOTIFY_DEBUG: %s  Remove(%q)\n",
 			time.Now().Format("15:04:05.000000000"), name)
@@ -305,6 +303,9 @@ func (w *inotify) Remove(name string) error {
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.isClosed() {
+		return nil
+	}
 	return w.remove(filepath.Clean(name))
 }
 
@@ -335,12 +336,11 @@ func (w *inotify) remove(name string) error {
 }
 
 func (w *inotify) WatchList() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.isClosed() {
 		return nil
 	}
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	entries := make([]string, 0, w.watches.len())
 	for pathname := range w.watches.path {
 		entries = append(entries, pathname)
