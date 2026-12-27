@@ -63,6 +63,40 @@ func TestRemoveState(t *testing.T) {
 	check(0)
 }
 
+func TestAddCloseRace(t *testing.T) {
+	t.Parallel()
+
+	file := join(t.TempDir(), "file")
+	if err := os.WriteFile(file, []byte("a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 500 {
+		w, err := NewWatcher()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var wg sync.WaitGroup
+		var addErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			addErr = w.Add(file)
+		}()
+		go func() {
+			defer wg.Done()
+			if err := w.Close(); err != nil {
+				t.Errorf("Close() returned error: %v", err)
+			}
+		}()
+		wg.Wait()
+		if addErr != nil && !errors.Is(addErr, ErrClosed) {
+			t.Fatalf("Add() racing with Close() returned %q", addErr)
+		}
+	}
+}
+
 // Ensure that the correct error is returned on overflows.
 func TestInotifyOverflow(t *testing.T) {
 	t.Parallel()
