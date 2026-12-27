@@ -151,3 +151,60 @@ func TestInotifyDeleteOpenFile(t *testing.T) {
 	e = w.stop(t)
 	cmpEvents(t, tmp, e, newEvents(t, `remove /file`))
 }
+
+// Closing a watcher must not remove watches from another watcher that
+// reused the closed inotify fd. See #819.
+func TestInotifyCloseDoesNotRemoveReusedFDWatch(t *testing.T) {
+	tmp := t.TempDir()
+	file1 := join(tmp, "file1")
+	file2 := join(tmp, "file2")
+	touch(t, file1)
+	touch(t, file2)
+
+	for i := range 200 {
+		w1, err := NewWatcher()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w1.Add(file1); err != nil {
+			w1.Close()
+			t.Fatal(err)
+		}
+
+		var wg sync.WaitGroup
+		var w2 *Watcher
+		var w2Err error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = w1.Close()
+		}()
+		go func() {
+			defer wg.Done()
+			w2, w2Err = NewWatcher()
+			if w2Err == nil {
+				w2Err = w2.Add(file2)
+			}
+		}()
+		wg.Wait()
+		if w2Err != nil {
+			if w2 != nil {
+				w2.Close()
+			}
+			t.Fatal(w2Err)
+		}
+
+		if err := os.WriteFile(file2, []byte(strconv.Itoa(i)), 0o600); err != nil {
+			w2.Close()
+			t.Fatal(err)
+		}
+		select {
+		case <-w2.Events:
+			w2.Close()
+		case <-time.After(time.Second):
+			watchList := w2.WatchList()
+			w2.Close()
+			t.Fatalf("iteration %d: second watcher missed write event on %q (WatchList=%v)", i, file2, watchList)
+		}
+	}
+}
