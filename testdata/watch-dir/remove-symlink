@@ -11,5 +11,8 @@ rm /link
 Output:
 	remove /link
 
-	kqueue:  # TODO: this is broken.
+	kqueue:
 		no-events
+
+	darwin:
+		remove /link
