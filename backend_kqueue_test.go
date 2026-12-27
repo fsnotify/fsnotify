@@ -8,6 +8,7 @@ package fsnotify
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
@@ -104,4 +105,39 @@ func TestRemoveState(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(0, 0)
+}
+
+func TestSendCreateIfNewCleansRemovedEntry(t *testing.T) {
+	dir := t.TempDir()
+	file := join(dir, "file")
+	touch(t, file)
+	w := newWatcher(t, dir)
+	defer w.Close()
+	kq := w.b.(*kqueue)
+
+	fi, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kq.addWatch(file, noteAllEvents, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	kq.watches.markSeen(file, false)
+
+	eventReceived := make(chan struct{})
+	go func() {
+		<-w.Events
+		close(eventReceived)
+	}()
+	_ = kq.sendCreateIfNew(file, fi)
+	<-eventReceived
+	if _, ok := kq.watches.byPath(file); ok {
+		t.Fatal("removed entry remains watched")
+	}
+	if kq.watches.seenBefore(file) {
+		t.Fatal("removed entry remains marked as seen")
+	}
 }
